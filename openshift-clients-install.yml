@@ -1,6 +1,6 @@
 #
 # Purpose:
-#   Installs the OpenShift cli client binaries and other complimentary tools used to operate an
+#   Installs the OpenShift cli client binaries and other complementary tools used to operate an
 #   OpenShift/Kubernetes cluster. Binaries are installed in /usr/local/bin.
 #
 #     - openshift-install binary
@@ -9,18 +9,25 @@
 #     - butane binary
 #     - helm binary
 #
+#   A tool is only downloaded when its installed version differs from the target version, and
+#   every download is verified against the sha256sum.txt published next to it on the mirror.
+#   The existing binaries are only replaced after a verified download.
+#
 # Package source:
 #   https://mirror.openshift.com/pub/
 #
-# Variables:
-#   - repo_base_url: (string, required). Default: "none"
-#   - ocp_arch: (string, required). Default: "none"
-#   - ocp_version: (string, required). Default: "none"
-#   - ocp_package: (list, required). Default: "none"
-#   - butane_version: (string, required). Default: "none"
-#   - butane_package: (string, required). Default: "none"
-#   - helm_version: (string, required). Default: "none"
-#   - helm_package: (string, required). Default: "none"
+# Usage:
+#   ansible-playbook openshift-clients-install.yml -K
+#
+# Variables (set under the play's vars, override with -e):
+#   - repo_base_url: (string) Mirror base URL.
+#   - ocp_arch: (string) Mirror architecture directory, e.g. amd64.
+#   - ocp_version: (string) OpenShift client and installer version, e.g. 4.22.25.
+#   - ocp_package: (list) OpenShift tarballs to install.
+#   - butane_version: (string) Mirror directory name for butane, e.g. v0.29.0-1.
+#   - butane_package: (string) Butane binary file name on the mirror.
+#   - helm_version: (string) Helm version, e.g. 4.3.3.
+#   - helm_package: (string) Helm tarball file name on the mirror.
 #
 # Tags:
 #   - [install_ocp_client]
@@ -33,14 +40,14 @@
   vars:
     repo_base_url: 'https://mirror.openshift.com/pub/openshift-v4'
     ocp_arch: amd64
-    ocp_version: 4.21.29
+    ocp_version: 4.22.25
     ocp_package:
       - 'openshift-client-linux-{{ ocp_version }}.tar.gz'
       - 'openshift-install-linux-{{ ocp_version }}.tar.gz'
     butane_version: v0.29.0-1
     butane_package: 'butane-{{ ocp_arch }}'
-    helm_version: 3.19.5.1-69
-    helm_package: 'helm-linux-{{ ocp_arch }}'
+    helm_version: 4.3.3
+    helm_package: 'helm-linux-{{ ocp_arch }}.tar.gz'
 
   tasks:
     - name: Ensure tasks run on Linux systems only
@@ -50,67 +57,106 @@
 
       block:
         - name: Get OpenShift clients installed version
-          shell: |
-            /usr/local/bin/oc version --client -o json | jq -r .releaseClientVersion
+          ansible.builtin.command: /usr/local/bin/oc version --client -o json
           register: oc_client_version
           changed_when: false
           failed_when: false
           tags:
             - install_ocp_client
 
-        - name: Set fact for current OpenShift client installation
-          set_fact:
-            oc_version_installed: '{{ oc_client_version.stdout if oc_client_version.rc == 0 else "not_installed" }}'
+        - name: Get openshift-install installed version
+          ansible.builtin.command: /usr/local/bin/openshift-install version
+          register: openshift_install_client_version
+          changed_when: false
+          failed_when: false
+          tags:
+            - install_ocp_client
+
+        - name: Set facts for current OpenShift client installation
+          ansible.builtin.set_fact:
+            oc_version_installed: >-
+              {{ (oc_client_version.stdout | from_json).releaseClientVersion
+                 if oc_client_version.rc == 0 else 'not_installed' }}
+            openshift_install_version_installed: >-
+              {{ openshift_install_client_version.stdout_lines[0].split()[-1]
+                 if openshift_install_client_version.rc == 0 else 'not_installed' }}
           tags:
             - install_ocp_client
 
         - name: Get butane client installed version
-          shell: |
-            /usr/local/bin/butane -V | awk '{ print $2 }'
+          ansible.builtin.command: /usr/local/bin/butane -V
           register: butane_client_version
           changed_when: false
           failed_when: false
           tags:
             - install_butane_client
 
+        # butane -V prints "Butane 0.29.0", while the mirror directory is named v0.29.0-1,
+        # so compare against the mirror name without the leading "v" and the "-N" build suffix.
         - name: Set fact for current butane client installation
-          set_fact:
-            butane_version_installed: '{{ butane_client_version.stdout if butane_client_version.rc == 0 else "not_installed" }}'
+          ansible.builtin.set_fact:
+            butane_version_installed: >-
+              {{ butane_client_version.stdout.split()[-1]
+                 if butane_client_version.rc == 0 else 'not_installed' }}
+            butane_version_target: "{{ butane_version | regex_replace('^v', '') | regex_replace('-[0-9]+$', '') }}"
           tags:
             - install_butane_client
 
-        - name: Remove previous versions of OpenShift clients if target version is different
-          ansible.builtin.file:
-            path: '/usr/local/bin/{{ item }}'
-            state: absent
-          loop:
-            - openshift-install
-            - oc
-            - kubectl
-          when:
-            - oc_version_installed != ocp_version
+        - name: Get helm client installed version
+          ansible.builtin.command: /usr/local/bin/helm version --short
+          register: helm_client_version
+          changed_when: false
+          failed_when: false
+          tags:
+            - install_helm_client
+
+        # helm version --short prints e.g. "v4.3.3+g755f166"
+        - name: Set fact for current helm client installation
+          ansible.builtin.set_fact:
+            helm_version_installed: >-
+              {{ helm_client_version.stdout | regex_replace('^v', '') | regex_replace('\+.*$', '')
+                 if helm_client_version.rc == 0 else 'not_installed' }}
+          tags:
+            - install_helm_client
+
+        - name: Create a temporary download directory
+          ansible.builtin.tempfile:
+            state: directory
+            suffix: .ocp-clients
+          register: download_dir
+          when: >-
+            oc_version_installed | default(ocp_version) != ocp_version or
+            openshift_install_version_installed | default(ocp_version) != ocp_version or
+            helm_version_installed | default(helm_version) != helm_version
+          tags:
+            - install_ocp_client
+            - install_helm_client
+
+        - name: 'Download and verify OpenShift clients version: {{ ocp_version }}'
+          ansible.builtin.get_url:
+            url: '{{ repo_base_url }}/{{ ocp_arch }}/clients/ocp/{{ ocp_version }}/{{ item }}'
+            dest: '{{ download_dir.path }}/{{ item }}'
+            checksum: 'sha256:{{ repo_base_url }}/{{ ocp_arch }}/clients/ocp/{{ ocp_version }}/sha256sum.txt'
+            mode: '0644'
+          loop: '{{ ocp_package }}'
+          when: >-
+            oc_version_installed != ocp_version or
+            openshift_install_version_installed != ocp_version
           tags:
             - install_ocp_client
 
         - name: 'Install OpenShift clients version: {{ ocp_version }}'
           ansible.builtin.unarchive:
-            src: '{{ repo_base_url }}/{{ ocp_arch }}/clients/ocp/{{ ocp_version }}/{{ item }}'
+            src: '{{ download_dir.path }}/{{ item }}'
             dest: /usr/local/bin
-            remote_src: yes
+            remote_src: true
             exclude:
               - README.md
           loop: '{{ ocp_package }}'
-          when:
-            - oc_version_installed != ocp_version
-          tags:
-            - install_ocp_client
-
-        - name: Remove previous versions of butane clients if target version is different
-          ansible.builtin.file:
-            path: /usr/local/bin/butane
-            state: absent
-          when:
-            - butane_version_installed != butane_version
+          become: true
+          when: >-
+            oc_version_installed != ocp_version or
+            openshift_install_version_installed != ocp_version
           tags:
             - install_ocp_client
 
@@ -118,41 +164,38 @@
           ansible.builtin.get_url:
             url: '{{ repo_base_url }}/{{ ocp_arch }}/clients/butane/{{ butane_version }}/{{ butane_package }}'
             dest: /usr/local/bin/butane
-            mode: 0755
+            checksum: 'sha256:{{ repo_base_url }}/{{ ocp_arch }}/clients/butane/{{ butane_version }}/sha256sum.txt'
+            force: true
+            mode: '0755'
+          become: true
           when:
-            - butane_version_installed != butane_version
+            - butane_version_installed != butane_version_target
           tags:
             - install_butane_client
 
-        - name: Get helm client installed version
-          shell: |
-            /usr/local/bin/helm version -c -o json | jq -r .version | sed 's/^v//'
-          register: helm_client_version
-          changed_when: false
-          failed_when: false
-          tags:
-            - install_helm_client
-
-        - name: Set fact for current helm client installation
-          set_fact:
-            helm_version_installed: '{{ helm_client_version.stdout if helm_client_version.rc == 0 else "not_installed" }}'
-          tags:
-            - install_helm_client
-
-        - name: Remove previous versions of helm clients if target version is different
-          ansible.builtin.file:
-            path: /usr/local/bin/helm
-            state: absent
+        - name: 'Download and verify Helm client version: {{ helm_version }}'
+          ansible.builtin.get_url:
+            url: '{{ repo_base_url }}/{{ ocp_arch }}/clients/helm/{{ helm_version }}/{{ helm_package }}'
+            dest: '{{ download_dir.path }}/{{ helm_package }}'
+            checksum: 'sha256:{{ repo_base_url }}/{{ ocp_arch }}/clients/helm/{{ helm_version }}/sha256sum.txt'
+            mode: '0644'
           when:
             - helm_version_installed != helm_version
           tags:
             - install_helm_client
 
+        # The tarball holds a single file named helm-linux-<arch>; rename it to helm on extraction.
         - name: 'Install Helm client version: {{ helm_version }}'
-          ansible.builtin.get_url:
-            url: '{{ repo_base_url }}/{{ ocp_arch }}/clients/helm/{{ helm_version }}/{{ helm_package }}'
-            dest: /usr/local/bin/helm
-            mode: 0755
+          ansible.builtin.unarchive:
+            src: '{{ download_dir.path }}/{{ helm_package }}'
+            dest: /usr/local/bin
+            remote_src: true
+            include:
+              - 'helm-linux-{{ ocp_arch }}'
+            extra_opts:
+              - --transform
+              - 's|^helm-linux-{{ ocp_arch }}$|helm|'
+          become: true
           when:
             - helm_version_installed != helm_version
           tags:
@@ -167,4 +210,14 @@
           tags:
             - install_ocp_client
             - install_butane_client
+            - install_helm_client
+
+      always:
+        - name: Remove the temporary download directory
+          ansible.builtin.file:
+            path: '{{ download_dir.path }}'
+            state: absent
+          when: download_dir.path is defined
+          tags:
+            - install_ocp_client
             - install_helm_client
